@@ -1,72 +1,106 @@
-import assert from 'assert';
+import assert from 'node:assert';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 import { ErrorClassifier } from '../core/src/detectors/errorClassifier.js';
 import { PortManager } from '../core/src/port/portManager.js';
 import { ExecInterceptor } from '../core/src/runner/execInterceptor.js';
+import { DevDaemonMcpServer } from '../core/src/mcp/server.js';
 import { EnterpriseLicenseVerifier } from '../ee/license/verifier.js';
 import { TeamKnowledgeMesh } from '../ee/knowledge/teamMesh.js';
 
-console.log('🧪 Running DevDaemon Test Suite...\n');
+async function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+console.log('Starting DevDaemon test suite...\n');
 
 // 1. ErrorClassifier Tests
-console.log('▶ Testing ErrorClassifier (Sub-5ms Pattern Recognition)...');
+const diagPort = ErrorClassifier.diagnose('Error: listen EADDRINUSE: address already in use :::3000');
+assert.strictEqual(diagPort.category, 'PORT_IN_USE');
+assert.strictEqual(diagPort.data.port, 3000);
+assert.ok(diagPort.suggestedFix.includes('kill-port 3000'));
 
-// Scenario A: Port In Use
-const portError = `Error: listen EADDRINUSE: address already in use :::3000`;
-const diagPort = ErrorClassifier.diagnose(portError);
-assert(diagPort.category === 'PORT_IN_USE', 'Category should be PORT_IN_USE');
-assert(diagPort.data.port === 3000, 'Extracted port should be 3000');
-assert(diagPort.suggestedFix.includes('kill-port 3000'), 'Fix should kill port 3000');
-console.log('  ✔ EADDRINUSE port 3000 correctly diagnosed');
+const diagNode = ErrorClassifier.diagnose("Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'dotenv'");
+assert.strictEqual(diagNode.category, 'MISSING_DEPENDENCY_NODE');
+assert.strictEqual(diagNode.data.package, 'dotenv');
+assert.strictEqual(diagNode.suggestedFix, 'npm install dotenv');
 
-// Scenario B: Node Module Missing
-const nodeError = `Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'dotenv'`;
-const diagNode = ErrorClassifier.diagnose(nodeError);
-assert(diagNode.category === 'MISSING_DEPENDENCY_NODE', 'Category should be MISSING_DEPENDENCY_NODE');
-assert(diagNode.data.package === 'dotenv', 'Extracted package should be dotenv');
-assert(diagNode.suggestedFix === 'npm install dotenv', 'Fix should install dotenv');
-console.log('  ✔ Missing Node package "dotenv" correctly diagnosed');
+const diagPy = ErrorClassifier.diagnose("ModuleNotFoundError: No module named 'fastapi'");
+assert.strictEqual(diagPy.category, 'MISSING_DEPENDENCY_PYTHON');
+assert.strictEqual(diagPy.suggestedFix, 'pip install fastapi');
 
-// Scenario C: Python Module Missing
-const pyError = `ModuleNotFoundError: No module named 'fastapi'`;
-const diagPy = ErrorClassifier.diagnose(pyError);
-assert(diagPy.category === 'MISSING_DEPENDENCY_PYTHON', 'Category should be MISSING_DEPENDENCY_PYTHON');
-assert(diagPy.suggestedFix === 'pip install fastapi', 'Fix should pip install fastapi');
-console.log('  ✔ Missing Python package "fastapi" correctly diagnosed');
+const diagGit = ErrorClassifier.diagnose('To github.com:repo.git ! [rejected] main -> main (fetch first)');
+assert.strictEqual(diagGit.category, 'GIT_PUSH_REJECTED');
+assert.ok(diagGit.suggestedFix.includes('git pull --rebase'));
 
-// Scenario D: Git Push Rejected
-const gitError = `To github.com:repo.git ! [rejected] main -> main (fetch first)`;
-const diagGit = ErrorClassifier.diagnose(gitError);
-assert(diagGit.category === 'GIT_PUSH_REJECTED', 'Category should be GIT_PUSH_REJECTED');
-assert(diagGit.suggestedFix.includes('git pull --rebase'), 'Fix should pull --rebase');
-console.log('  ✔ Git rejected push correctly diagnosed');
+// 2. PortManager real inspection & validation
+assert.throws(() => PortManager.getProcessOnPort('99999'), /Invalid port number/);
+const freePort = await getFreePort();
+const emptyProc = PortManager.getProcessOnPort(freePort);
+assert.strictEqual(emptyProc, null);
+const alreadyFree = PortManager.freePort(freePort);
+assert.strictEqual(alreadyFree.success, true);
 
-// 2. PortManager Tests
-console.log('\n▶ Testing PortManager (Port Inspection & Freeing)...');
-const freeRes = PortManager.freePort(3000, { simulate: true });
-assert(freeRes.success === true, 'Free port should succeed');
-assert(freeRes.port === 3000, 'Port should match');
-console.log(`  ✔ Port freeing verified: ${freeRes.message}`);
+// Spawn a real child HTTP/TCP listener on freePort and let PortManager detect & terminate it
+const childScript = `import('node:net').then(({ default: net }) => { const s = net.createServer(); s.listen(${freePort}, '127.0.0.1', () => console.log('READY')); });`;
+const child = spawn(process.execPath, ['-e', childScript], { stdio: ['ignore', 'pipe', 'ignore'] });
+await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Timed out waiting for child listener')), 5000);
+  child.stdout.on('data', (chunk) => {
+    if (chunk.toString().includes('READY')) {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+});
 
-// 3. ExecInterceptor Tests
-console.log('\n▶ Testing ExecInterceptor (Command Execution & Interception)...');
+try {
+  const proc = PortManager.getProcessOnPort(freePort);
+  assert.ok(proc && proc.pid === child.pid, 'PortManager must identify the exact child PID');
+  const killed = PortManager.freePort(freePort);
+  assert.strictEqual(killed.success, true);
+  assert.strictEqual(killed.killedPid, child.pid);
+} finally {
+  if (!child.killed) child.kill('SIGKILL');
+}
+
+// 3. ExecInterceptor Tests (clean + failure interception)
 const interceptor = new ExecInterceptor();
 const cleanRun = await interceptor.runCommand('node -e "console.log(\'OK\')"');
-assert(cleanRun.success === true, 'Clean command should succeed');
-assert(cleanRun.exitCode === 0, 'Exit code should be 0');
-console.log(`  ✔ Clean command executed successfully in ${cleanRun.durationMs}ms`);
+assert.strictEqual(cleanRun.success, true);
+assert.strictEqual(cleanRun.exitCode, 0);
 
-// 4. Enterprise Edition Tests
-console.log('\n▶ Testing Enterprise Edition (Team Knowledge Mesh & Licensing)...');
+const failedRun = await interceptor.runCommand('node -e "console.error(\'Error: listen EADDRINUSE :::3000\'); process.exit(1)"');
+assert.strictEqual(failedRun.success, false);
+assert.strictEqual(failedRun.diagnosis.category, 'PORT_IN_USE');
+
+// 4. MCP Server JSON-RPC Tests
+const mcp = new DevDaemonMcpServer();
+const initRes = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize' });
+assert.strictEqual(initRes.result.serverInfo.name, 'devdaemon-mcp');
+const listRes = await mcp.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+assert.strictEqual(listRes.result.tools.length, 3);
+const diagCall = await mcp.handleMessage({
+  jsonrpc: '2.0',
+  id: 3,
+  method: 'tools/call',
+  params: { name: 'devdaemon_diagnose_error', arguments: { error_text: "ModuleNotFoundError: No module named 'httpx'" } },
+});
+assert.ok(diagCall.result.content[0].text.includes('pip install httpx'));
+
+// 5. Enterprise Edition Tests
 const sampleKey = EnterpriseLicenseVerifier.generateSampleKey('engineer@acme.corp');
 const verif = EnterpriseLicenseVerifier.verifyKey(sampleKey);
-assert(verif.valid === true, 'Sample enterprise key should verify');
-console.log(`  ✔ Verified enterprise license for: ${verif.licensee}`);
-
+assert.strictEqual(verif.valid, true);
 const mesh = new TeamKnowledgeMesh(sampleKey);
-const recRes = mesh.recordResolution('ERR_PORT_3000', 'Run kill-port 3000 then check docker compose');
-assert(recRes.success === true, 'Resolution should be recorded');
-const lookup = mesh.lookupResolution('ERR_PORT_3000');
-assert(lookup !== null, 'Lookup should return resolution');
-console.log(`  ✔ Team knowledge mesh recorded and retrieved verified resolution`);
+assert.strictEqual(mesh.recordResolution('ERR_PORT_3000', 'Run kill-port 3000').success, true);
+assert.ok(mesh.lookupResolution('ERR_PORT_3000') !== null);
 
-console.log('\n🎉 ALL DEVDAEMON TESTS PASSED WITH 100% SUCCESS!\n');
+console.log('ALL DEVDAEMON TESTS PASSED!');

@@ -1,5 +1,5 @@
-import { execSync } from 'child_process';
-import os from 'os';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
 
 export class PortManager {
   static getProcessOnPort(port) {
@@ -10,10 +10,10 @@ export class PortManager {
 
     try {
       if (os.platform() === 'win32') {
-        const output = execSync(`netstat -ano -p tcp`, { encoding: 'utf-8' });
-        const lines = output.split('\n');
+        const output = execFileSync('netstat', ['-ano', '-p', 'tcp'], { encoding: 'utf-8' });
+        const lines = output.split(/\r?\n/);
         for (const line of lines) {
-          if (line.includes(`:${portNum}`) && line.includes('LISTENING')) {
+          if (line.includes(`:${portNum} `) && line.includes('LISTENING')) {
             const parts = line.trim().split(/\s+/);
             const pid = parseInt(parts[parts.length - 1], 10);
             if (!isNaN(pid) && pid > 0) {
@@ -22,57 +22,49 @@ export class PortManager {
           }
         }
       } else {
-        const output = execSync(`lsof -ti:${portNum}`, { encoding: 'utf-8' }).trim();
+        const output = execFileSync('lsof', [`-ti:${portNum}`], { encoding: 'utf-8' }).trim();
         if (output) {
           const pid = parseInt(output.split('\n')[0], 10);
-          return { port: portNum, pid, platform: 'unix' };
+          if (!isNaN(pid) && pid > 0) {
+            return { port: portNum, pid, platform: 'unix' };
+          }
         }
       }
     } catch {
-      // No process found or command failed
+      return null;
     }
 
     return null;
   }
 
-  static freePort(port, options = {}) {
-    if (options.simulate) {
-      return {
-        success: true,
-        port: parseInt(port, 10),
-        killedPid: 1337,
-        simulated: true,
-        message: `Simulated termination of zombie process (PID 1337) holding port ${port}`
-      };
-    }
-
+  static freePort(port) {
     const proc = this.getProcessOnPort(port);
     if (!proc) {
       return {
         success: true,
         port: parseInt(port, 10),
-        message: `Port ${port} is already free.`
+        message: `Port ${port} is already free.`,
       };
     }
 
     try {
       if (os.platform() === 'win32') {
-        execSync(`taskkill /F /PID ${proc.pid}`);
+        execFileSync('taskkill', ['/F', '/PID', String(proc.pid)], { stdio: 'ignore' });
       } else {
-        execSync(`kill -9 ${proc.pid}`);
+        execFileSync('kill', ['-9', String(proc.pid)], { stdio: 'ignore' });
       }
       return {
         success: true,
         port: proc.port,
         killedPid: proc.pid,
-        message: `Successfully terminated process ${proc.pid} on port ${proc.port}`
+        message: `Successfully terminated process ${proc.pid} on port ${proc.port}`,
       };
     } catch (err) {
       return {
         success: false,
         port: proc.port,
         pid: proc.pid,
-        error: err.message
+        error: err.message,
       };
     }
   }
